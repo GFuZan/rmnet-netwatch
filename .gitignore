@@ -1,0 +1,7 @@
+.DS_Store
+__MACOSX/
+*.zip
+*.log
+
+# 构建产物：由 make / CI 生成，不随源码提交
+/bin/

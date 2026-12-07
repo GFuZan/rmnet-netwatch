@@ -1,6 +1,6 @@
 id=rmnet-netwatch
 name=rmnet-netwatch
-version=1.0
-versionCode=1
+version=2.0.1
+versionCode=201
 author=gfuzan
-description=自动检测 rmnet_data* 接口可用性并切换 NET_TABLE 默认路由
+description=设备 APN 默认路由维护（事件驱动）：实时把受管 APN 的 default 写进目标表，APN 掉线即撤，WiFi 有上游时自动让位

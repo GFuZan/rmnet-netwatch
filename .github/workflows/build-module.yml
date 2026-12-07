@@ -1,0 +1,155 @@
+name: Build Magisk Module
+
+on:
+  push:
+    branches:
+      - main
+      - 'release/**'
+    tags:
+      - 'v*'
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-module-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      # 不走 android-actions/setup-android：它内部会执行 `sdkmanager tools`，
+      # 该包在新版 cmdline-tools 里已移除，会直接失败。这里只装 pinned 的 NDK。
+      - name: Cache NDK
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/ndk
+          key: ndk-${{ runner.os }}-r27b
+
+      - name: Install NDK (r27b / 27.1.12297006)
+        run: |
+          set -euo pipefail
+          NDK_ROOT="$RUNNER_TEMP/ndk"
+          NDK_DIR="$NDK_ROOT/android-ndk-r27b"
+          mkdir -p "$NDK_ROOT"
+          if [ ! -x "$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" ]; then
+            curl -fsSL --retry 3 -o /tmp/ndk.zip \
+              https://dl.google.com/android/repository/android-ndk-r27b-linux.zip
+            unzip -q /tmp/ndk.zip -d "$NDK_ROOT"
+          fi
+          test -x "$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin/clang"
+          echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+          "$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" --version
+
+      - name: Build binaries (arm64 + arm32)
+        run: |
+          set -euo pipefail
+          make NDK="$ANDROID_NDK_HOME" all
+          ls -l bin
+          file bin/rmnet_netwatch-arm64 bin/rmnet_netwatch-arm
+          file bin/rmnet_netwatch-arm64 | grep -q 'ARM aarch64'
+          file bin/rmnet_netwatch-arm  | grep -q 'ARM,'
+
+      - name: Package Magisk module zip
+        id: pack
+        run: |
+          set -euo pipefail
+          CONF_VER="$(sed -n 's/^version=//p' module.prop | head -1)"
+          CONF_VER="${CONF_VER:-0.0.0}"
+
+          # 包名：tag 触发时以 tag 为准（v2.0.1 -> 2.0.1），并要求与 module.prop 一致；
+          # 分支/PR 触发时只能取 module.prop。
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            VER="${GITHUB_REF_NAME#v}"
+            if [ "$VER" != "$CONF_VER" ]; then
+              echo "::error::tag ${GITHUB_REF_NAME} 与 module.prop 的 version=${CONF_VER} 不一致，先改 module.prop 再打 tag（否则 Release 里会出现两个不同名的 zip）"
+              exit 1
+            fi
+          else
+            VER="$CONF_VER"
+          fi
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+
+          rm -rf dist && mkdir -p dist/module
+          cp module.prop config.conf customize.sh service.sh dist/module/
+          cp -r META-INF bin dist/module/
+          chmod 0755 dist/module/service.sh dist/module/customize.sh \
+                     dist/module/META-INF/com/google/android/update-binary \
+                     dist/module/bin/rmnet_netwatch-arm64 dist/module/bin/rmnet_netwatch-arm
+
+          ZIP="dist/rmnet-netwatch-v${VER}.zip"
+          (cd dist/module && zip -r -X "../rmnet-netwatch-v${VER}.zip" .)
+
+          echo "--- zip 内容 ---"
+          unzip -l "$ZIP"
+          unzip -l "$ZIP" | grep -q 'module.prop'
+          unzip -l "$ZIP" | grep -q 'bin/rmnet_netwatch-arm64'
+          unzip -l "$ZIP" | grep -q 'bin/rmnet_netwatch-arm'
+          unzip -l "$ZIP" | grep -q 'META-INF/com/google/android/update-binary'
+
+          (cd dist && sha256sum ./*.zip | tee SHA256SUMS.txt)
+          # 产物只允许这一个 zip + 校验文件；多出来的直接失败（防止上传陈旧包）
+          [ "$(ls dist/*.zip | wc -l)" -eq 1 ] || { echo "::error::dist 里出现多个 zip"; ls -l dist; exit 1; }
+          echo "zip=$ZIP" >> "$GITHUB_OUTPUT"
+          echo "sums=dist/SHA256SUMS.txt" >> "$GITHUB_OUTPUT"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: rmnet-netwatch-magisk-v${{ steps.pack.outputs.version }}
+          path: |
+            ${{ steps.pack.outputs.zip }}
+            ${{ steps.pack.outputs.sums }}
+          if-no-files-found: error
+
+      # Release 资产只增不减：重打/重跑同一个 tag 时，先把名字对不上的旧资产删掉，
+      # 避免出现「v2.0.1 的 Release 里同时挂着 v2.0.0.zip 和 v2.0.1.zip」。
+      - name: Clean stale release assets (tag push only)
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PKG_ZIP: ${{ steps.pack.outputs.zip }}
+        run: |
+          set -euo pipefail
+          TAG="$GITHUB_REF_NAME"
+          KEEP_ZIP="$(basename "$PKG_ZIP")"
+          KEEP_SUMS="SHA256SUMS.txt"
+
+          if ! gh api "repos/${GH_REPO}/releases/tags/${TAG}" > /tmp/release.json 2>/dev/null; then
+            echo "release ${TAG} 还不存在，无需清理"
+            exit 0
+          fi
+
+          gh api "repos/${GH_REPO}/releases/tags/${TAG}" \
+            --jq '.assets[] | "\(.id) \(.name)"' > /tmp/assets.txt
+          [ -s /tmp/assets.txt ] || { echo "没有既有资产"; exit 0; }
+
+          while read -r id name; do
+            case "$name" in
+              "$KEEP_ZIP"|"$KEEP_SUMS")
+                echo "保留资产 ${name}" ;;
+              *)
+                echo "删除旧资产 ${name}（id=${id}）"
+                gh api -X DELETE "repos/${GH_REPO}/releases/assets/${id}" ;;
+            esac
+          done < /tmp/assets.txt
+
+      - name: Attach zip to release (tag push only)
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v3
+        with:
+          files: |
+            ${{ steps.pack.outputs.zip }}
+            ${{ steps.pack.outputs.sums }}
+          fail_on_unmatched_files: true
+          overwrite_files: true
+          generate_release_notes: true
