@@ -16,6 +16,7 @@ BIN=${BIN:-/data/local/tmp/rnw_hs}
 UPLINK=${UPLINK:-eth0}
 AP_IF=${AP_IF:-dummy0}
 AP_CIDR=${AP_CIDR:-192.168.77.1/24}
+AP_SUBNET=${AP_SUBNET:-192.168.77.0/24}
 DNS=${DNS:-9.9.9.9}
 TABLE=${TABLE:-30}
 SLOW=${SLOW:-0}
@@ -42,6 +43,7 @@ cleanup() {
     iptables -t nat -F rnw_hs_pre  2>/dev/null; iptables -t nat -X rnw_hs_pre  2>/dev/null
     iptables -t filter -F rnw_hs_fwd 2>/dev/null; iptables -t filter -X rnw_hs_fwd 2>/dev/null
     ip rule del iif "$AP_IF" lookup "$TABLE" pref 15000 2>/dev/null
+    ip -4 route del "$AP_SUBNET" dev "$AP_IF" table "$TABLE" 2>/dev/null
     ip route flush table "$TABLE" 2>/dev/null
     ip addr del "$AP_CIDR" dev "$AP_IF" 2>/dev/null
     setprop net.lte.apn3.ifname "" 2>/dev/null
@@ -63,6 +65,7 @@ n_post() { iptables -t nat -S rnw_hs_post 2>/dev/null | grep -c -- "-o $UPLINK -
 n_dns()  { iptables -t nat -S rnw_hs_pre 2>/dev/null | grep -c -- "--dport 53"; }
 n_fwd()  { iptables -t filter -S rnw_hs_fwd 2>/dev/null | grep -c -- "-j ACCEPT"; }
 n_rule() { ip rule show 2>/dev/null | grep -c "iif $AP_IF lookup $TABLE"; }
+n_route() { ip -4 route show table "$TABLE" 2>/dev/null | grep -c "^$AP_SUBNET dev $AP_IF"; }
 
 echo "== 准备环境（$AP_IF $AP_CIDR / 上行 $UPLINK / 表 $TABLE）=="
 [ -x "$BIN" ] || { echo "找不到可执行文件 $BIN"; exit 1; }
@@ -88,12 +91,15 @@ nohup env CONF="$CONF" "$BIN" >/dev/null 2>&1 &
 sleep 2
 tick
 
-echo "== 场景 1：开启后应下发 SNAT / DNS / FORWARD / ip rule =="
+echo "== 场景 1：开启后应下发 SNAT / DNS / FORWARD / ip rule / 回程路由 =="
 check_eq "MASQUERADE 条数" "$(n_post)" 1
 check_eq "DNS 劫持条数"   "$(n_dns)"  2
 check_eq "FORWARD ACCEPT" "$(n_fwd)"  2
 check_eq "ip rule 条数"   "$(n_rule)" 1
+check_eq "回程路由条数"   "$(n_route)" 1
 grep -q "HOTSPOT on:" "$LOG" && ok "日志有 HOTSPOT on" || bad "日志缺 HOTSPOT on"
+grep -q "HOTSPOT route: $AP_SUBNET dev $AP_IF table $TABLE" "$LOG" \
+    && ok "日志有 HOTSPOT route" || bad "日志缺 HOTSPOT route"
 
 echo "== 场景 2：重复 tick 不应产生重复规则 =="
 tick
@@ -101,6 +107,7 @@ check_eq "MASQUERADE 条数" "$(n_post)" 1
 check_eq "DNS 劫持条数"   "$(n_dns)"  2
 check_eq "FORWARD ACCEPT" "$(n_fwd)"  2
 check_eq "ip rule 条数"   "$(n_rule)" 1
+check_eq "回程路由条数"   "$(n_route)" 1
 
 echo "== 场景 3：DNS 变化应重建劫持规则且只剩新地址 =="
 setprop "net.$UPLINK.dns1" 1.1.1.1
@@ -115,6 +122,7 @@ tick
 check_eq "nat 链残留"    "$(iptables -t nat -S 2>/dev/null | grep -c rnw_hs)" 0
 check_eq "filter 链残留" "$(iptables -t filter -S 2>/dev/null | grep -c rnw_hs)" 0
 check_eq "ip rule 残留"  "$(n_rule)" 0
+check_eq "回程路由残留"  "$(n_route)" 0
 
 if [ "$SLOW" = "1" ]; then
     echo "== 场景 5（SLOW）：跳转被外部删除后 30s 内自愈 =="
@@ -130,6 +138,12 @@ if [ "$SLOW" = "1" ]; then
     check_eq "人工清空后 DNS 规则数" "$(n_dns)" 0
     sleep 32
     check_eq "复核后 DNS 规则数" "$(n_dns)" 2
+
+    echo "== 场景 5c（SLOW）：回程路由被删除后应自愈 =="
+    ip -4 route del "$AP_SUBNET" dev "$AP_IF" table "$TABLE" 2>/dev/null
+    check_eq "人工删除后回程路由数" "$(n_route)" 0
+    sleep 32
+    check_eq "复核后回程路由数" "$(n_route)" 1
 fi
 
 echo "== 场景 6：进程退出应清理干净 =="
@@ -137,6 +151,7 @@ kill -TERM "$(pidof rnw_hs 2>/dev/null)" 2>/dev/null
 sleep 1
 check_eq "nat 链残留"    "$(iptables -t nat -S 2>/dev/null | grep -c rnw_hs)" 0
 check_eq "ip rule 残留"  "$(n_rule)" 0
+check_eq "回程路由残留"  "$(n_route)" 0
 
 echo
 echo "结果：通过 $PASS 项，失败 $FAIL 项"

@@ -1079,6 +1079,7 @@ static int g_hs_reverifying;       /* 1 = 本次 apply 来自定时复核（不�
 #define HS_MARK "/dev/rmnet-netwatch.hs"   /* 兜底规则"正在生效"的标记（tmpfs，重启自动消失） */
 static char g_hs_dev[IFNAMSIZ];    /* 下发时的上行 dev */
 static char g_hs_dns[64];          /* 下发时的 DNS（空 = 未下发 DNS 规则） */
+static char g_hs_subnet[32];       /* 下发到目标表的热点回程网段（如 192.168.43.0/24） */
 
 /* 执行外部命令（argv 形式，不经 shell；子进程 stdout/stderr 丢弃）。
  * 参数：argv - NULL 结尾的参数数组，argv[0] 为绝对路径
@@ -1176,6 +1177,47 @@ static int hotspot_iface_ready(void)
     return iface_has_ipv4(C.hotspot_if);
 }
 
+/* 读取热点口的 IPv4 网段（CIDR），用于把热点客户端的回程路由写进目标表。
+ * 参数：ifname - 接口名；out - 输出缓冲（如 "192.168.43.0/24"）；n - out 大小
+ * 返回：1 = 成功；0 = 接口无有效 IPv4 / 掩码不可用 */
+static int hs_subnet_of(const char *ifname, char *out, size_t n)
+{
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0)
+        return 0;
+
+    struct ifreq ifr, mask;
+    memset(&ifr, 0, sizeof(ifr));
+    memset(&mask, 0, sizeof(mask));
+    snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "%s", ifname);
+    snprintf(mask.ifr_name, sizeof(mask.ifr_name), "%s", ifname);
+
+    int ok = (ioctl(fd, SIOCGIFADDR, &ifr) == 0 &&
+              ioctl(fd, SIOCGIFNETMASK, &mask) == 0);
+    close(fd);
+    if (!ok)
+        return 0;
+
+    uint32_t addr = ((struct sockaddr_in *)&ifr.ifr_addr)->sin_addr.s_addr;
+    uint32_t m = ((struct sockaddr_in *)&mask.ifr_netmask)->sin_addr.s_addr;
+    uint32_t bits = ntohl(m);
+    if (bits == 0 || bits == 0xffffffffu)
+        return 0;
+
+    int prefix = 0;
+    for (uint32_t b = bits; b & 0x80000000u; b <<= 1)
+        prefix++;
+    if (prefix > 0 && (bits << prefix) != 0)
+        return 0;   /* 非连续掩码 */
+    if (prefix > 30)
+        return 0;   /* /31、/32 不是热点客户端网段 */
+
+    uint32_t net = addr & m;
+    const unsigned char *p = (const unsigned char *)&net;
+    snprintf(out, n, "%u.%u.%u.%u/%d", p[0], p[1], p[2], p[3], prefix);
+    return 1;
+}
+
 /* 检查 ip rule 里是否已有「iif <hs> ... lookup <表>」。
  * 用 fork+pipe 直接读 `ip rule show` 的输出（不经 popen，避免依赖 /bin/sh）。
  * 参数：hs - 热点接口名；tbl - 表号字符串
@@ -1238,6 +1280,59 @@ static int hs_rule_present(const char *hs, const char *tbl)
     return found;
 }
 
+/* 检查目标表里是否已有「<cidr> dev <hs>」回程路由。
+ * 参数：cidr - 热点网段（如 192.168.43.0/24）；hs - 热点接口名；tbl - 表号字符串
+ * 返回：1 = 已有；0 = 没有；-1 = 查询失败 */
+static int hs_route_present(const char *cidr, const char *hs, const char *tbl)
+{
+    int pfd[2];
+    if (pipe(pfd) != 0)
+        return -1;
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pfd[0]);
+        close(pfd[1]);
+        return -1;
+    }
+    if (pid == 0) {
+        dup2(pfd[1], STDOUT_FILENO);
+        int nul = open("/dev/null", O_WRONLY);
+        if (nul >= 0)
+            dup2(nul, STDERR_FILENO);
+        close(pfd[0]);
+        close(pfd[1]);
+        const char *argv[] = { C.ip_bin, "-4", "route", "show", "table", tbl, NULL };
+        execv(argv[0], (char *const *)argv);
+        _exit(127);
+    }
+
+    close(pfd[1]);
+    FILE *fp = fdopen(pfd[0], "r");
+    if (!fp) {
+        close(pfd[0]);
+        while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+        return -1;
+    }
+
+    char prefix[64];
+    snprintf(prefix, sizeof(prefix), "%s dev %s", cidr, hs);
+    size_t plen = strlen(prefix);
+
+    int found = 0;
+    char line[256];
+    while (!found && fgets(line, sizeof(line), fp)) {
+        if (strncmp(line, prefix, plen))
+            continue;
+        char after = line[plen];
+        if (after == 0 || after == ' ' || after == '\t' || after == '\n')
+            found = 1;
+    }
+    fclose(fp);
+    while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+    return found;
+}
+
 /* 下发/刷新热点兜底规则（幂等：每条先 -C 再按需 -I/-A）。
  * dev/dns 变化时只重建自己那几条链里的规则，不动别人的规则。
  * 参数：dev - 上行（APN）接口名；dns - DNS 劫持目标（空 = 不做 DNS 劫持）
@@ -1252,13 +1347,22 @@ static void hotspot_apply(const char *dev, const char *dns)
     char tbl[12];
     snprintf(tbl, sizeof(tbl), "%d", C.table_veh);
 
+    char subnet[32];
+    subnet[0] = 0;
+    if (C.table_veh != TABLE_MAIN)
+        hs_subnet_of(hs, subnet, sizeof(subnet));
+
     if (C.dry) {
-        if (!g_hs_active)
+        if (!g_hs_active) {
             logmsg("[dry] hotspot: %s -> %s, dns=%s, rule lookup %s",
                    hs, devb, dnsb[0] ? dnsb : "(none)", tbl);
+            if (subnet[0])
+                logmsg("[dry] ip -4 route replace %s dev %s table %s", subnet, hs, tbl);
+        }
         g_hs_active = 1;
         snprintf(g_hs_dev, sizeof(g_hs_dev), "%s", devb);
         snprintf(g_hs_dns, sizeof(g_hs_dns), "%s", dnsb);
+        snprintf(g_hs_subnet, sizeof(g_hs_subnet), "%s", subnet);
         return;
     }
 
@@ -1343,6 +1447,24 @@ static void hotspot_apply(const char *dev, const char *dns)
         }
     }
 
+    /* 回程路由：目标表只有 default 指向 APN 时，目的为热点客户端的回包会命中
+     * default 被送回 APN（表 20 的优先级早于 main，热点网段只在 main 表里）。
+     * 把热点网段写进目标表，回包就能经热点口送回客户端；与 NAT/DNS 同生命周期。 */
+    if (subnet[0]) {
+        if (hs_route_present(subnet, hs, tbl) != 1) {
+            const char *r[] = { C.ip_bin, "-4", "route", "replace", subnet,
+                                "dev", hs, "table", tbl, NULL };
+            if (run_argv(r) == 0) {
+                logmsg("HOTSPOT route: %s dev %s table %s", subnet, hs, tbl);
+                g_hs_repaired = 1;
+            } else {
+                logmsg_key("hs|route-fail",
+                           "WARN: hotspot: 回程路由写入失败（ip route replace）");
+            }
+        }
+    }
+    snprintf(g_hs_subnet, sizeof(g_hs_subnet), "%s", subnet);
+
     if (!g_hs_active)
         logmsg("HOTSPOT on: %s -> %s dns=%s", hs, devb, dnsb[0] ? dnsb : "(none)");
 
@@ -1363,7 +1485,7 @@ static void hotspot_apply(const char *dev, const char *dns)
         g_hs_verify = 1;   /* 真实事件触发过一次 no-op tick，补 1 次复核 */
 }
 
-/* 撤掉热点兜底：删跳转 → 清空并删链 → 删 ip rule（全部尽力而为，失败不报错）。
+/* 撤掉热点兜底：删跳转 → 清空并删链 → 删 ip rule 与回程路由（全部尽力而为，失败不报错）。
  * 参数：无
  * 返回：无 */
 static void hotspot_cleanup(void)
@@ -1379,6 +1501,7 @@ static void hotspot_cleanup(void)
         g_hs_verify = 0;
         g_hs_dev[0] = 0;
         g_hs_dns[0] = 0;
+        g_hs_subnet[0] = 0;
         return;
     }
 
@@ -1399,12 +1522,24 @@ static void hotspot_cleanup(void)
     IPT("filter", "-F", HS_FWD);
     IPT("filter", "-X", HS_FWD);
 
-    /* 无条件尝试删除（-D 不存在时本就返回非 0）：开关从 1 改成 0 后也要能把旧规则清掉 */
+    /* 无条件尝试删除（-D/-del 不存在时本就返回非 0）：开关从 1 改成 0 后也要能把旧规则清掉 */
     if (C.table_veh != TABLE_MAIN) {
         const char *r[] = { C.ip_bin, "rule", "del", "iif", hs, "lookup", tbl, NULL };
         for (int i = 0; i < 3; i++)
             if (run_argv(r) != 0)
                 break;
+
+        /* 进程重启后内存里没有 g_hs_subnet，兜底从接口现地址推算一次 */
+        char subnet[32];
+        if (g_hs_subnet[0])
+            snprintf(subnet, sizeof(subnet), "%s", g_hs_subnet);
+        else if (!hs_subnet_of(hs, subnet, sizeof(subnet)))
+            subnet[0] = 0;
+        if (subnet[0]) {
+            const char *d[] = { C.ip_bin, "-4", "route", "del", subnet,
+                                "dev", hs, "table", tbl, NULL };
+            run_argv(d);
+        }
     }
     unlink(HS_MARK);
 
@@ -1414,6 +1549,7 @@ static void hotspot_cleanup(void)
     g_hs_verify = 0;
     g_hs_dev[0] = 0;
     g_hs_dns[0] = 0;
+    g_hs_subnet[0] = 0;
 }
 
 /* 每轮维护后调用：热点开着、且目标表 default 正是本模块为 APN 写的那条（want 非空）
@@ -1429,11 +1565,14 @@ static void hotspot_tick(const char *want)
         char dns[64];
         hotspot_dns_for(want, dns, sizeof(dns));
 
-        /* 快速路径：已在生效、上行口和 DNS 都没变、且锚点跳转还在，就不必重跑整套
-         * 幂等检查（-C 有 8 次 fork）。锚点被 netd 之类清掉时才走完整 apply。
+        /* 快速路径：已在生效、上行口和 DNS 都没变、锚点跳转和回程路由都还在，
+         * 就不必重跑整套幂等检查（-C 有 8 次 fork）。任一被 netd 之类清掉时走完整 apply。
          * 定时复核（hotspot_reverify）仍会完整核对，补上链内规则丢失的情况。 */
+        char tbl[12];
+        snprintf(tbl, sizeof(tbl), "%d", C.table_veh);
         if (g_hs_active && !strcmp(want, g_hs_dev) && !strcmp(dns, g_hs_dns) &&
-            IPT("nat", "-C", "POSTROUTING", "-j", HS_POST) == 0)
+            IPT("nat", "-C", "POSTROUTING", "-j", HS_POST) == 0 &&
+            (!g_hs_subnet[0] || hs_route_present(g_hs_subnet, C.hotspot_if, tbl) == 1))
             return;
 
         hotspot_apply(want, dns);

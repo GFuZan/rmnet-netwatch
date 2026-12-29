@@ -56,7 +56,7 @@ $ADBQ shell "chmod 755 $T/rnw_core $T/rnw_hs $T/core_test.sh $T/hotspot_nat_test
 echo "设备就绪：$($ADBQ shell getprop ro.product.model 2>/dev/null | LC_ALL=C tr -d '\r') (API $($ADBQ shell getprop ro.build.version.sdk 2>/dev/null | LC_ALL=C tr -d '\r'))"
 
 run_suite "核心维护（76 项）" "BIN=$T/rnw_core sh $T/core_test.sh"
-run_suite "热点兜底（20 项${SLOWARG:+，含 SLOW}）" "BIN=$T/rnw_hs UPLINK=radio0 AP_IF=wlan0 $SLOWARG sh $T/hotspot_nat_test.sh"
+run_suite "热点兜底（27 项${SLOWARG:+，含 SLOW}）" "BIN=$T/rnw_hs UPLINK=radio0 AP_IF=wlan0 $SLOWARG sh $T/hotspot_nat_test.sh"
 
 $ADBQ shell "rm -f $T/rnw_core $T/rnw_hs $T/core_test.sh $T/hotspot_nat_test.sh /dev/rmnet-netwatch.hs" >/dev/null 2>&1
 
