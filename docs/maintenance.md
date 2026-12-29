@@ -33,7 +33,8 @@ su 0 env CONF="$module_dir/config.conf" "$binary" status
 部分 ROM 只通过属性和广播公布 APN 连接，Android 自带的热点共享找不到这些连接。设 `HOTSPOT_NAT=1` 后，热点接口已配置 IPv4、目标表的默认路由指向模块选中的 APN 时，模块会补上源地址转换、转发和 DNS 规则。热点关闭、APN 掉线或让位给 Wi-Fi 时会撤回这些规则。
 
 - `HOTSPOT_IF` 默认是 `softap0`，按设备实际热点接口填写。
-- `HOTSPOT_RULE=1` 时会为热点接口添加一条查目标表的规则，优先级由 `HOTSPOT_RULE_PREF` 指定，默认 `15000`。目标表是 `main` 时沿用系统对主表的查找。
+- `HOTSPOT_RULE=1` 时会为热点接口添加一条查目标表的规则，优先级由 `HOTSPOT_RULE_PREF` 指定，默认 `15000`。
+- 回程路由：`HOTSPOT_ROUTE=1`（默认）且热点兜底生效时，模块会把热点接口的 IPv4 网段写进 `TABLE_VEH`，避免目的为热点客户端的回包命中表内 default 被送回 APN。热点关闭、APN 掉线或 Wi-Fi 让位时随兜底规则一并清理，且只清理模块自己写入过的网段。设为 `0` 则完全不写也不删回程路由。
 - `HOTSPOT_DNS` 留空时先取 `net.<APN 接口>.dns1`，再取 `net.dns1`。有有效的 IPv4 DNS 时，规则仅处理明文 UDP/TCP 53 查询。热点共享仍取决于设备和运营商的热点设置。
 - `IPTABLES_BIN` 和 `IP_BIN` 分别默认为 `/system/bin/iptables` 和 `/system/bin/ip`，可按 ROM 调整。
 

@@ -72,6 +72,7 @@ typedef struct {
     int force_del;         /* FORCE_DEL：SET_MODE=replace 时 1=撤销不检查认领(强制) 0=检查(默认) */
     int hotspot_nat;       /* HOTSPOT_NAT：1=热点兜底(NAT/DNS) 0=关闭(默认) */
     int hotspot_rule;      /* HOTSPOT_RULE：1=补 ip rule iif <热点口> lookup <表>(默认) */
+    int hotspot_route;     /* HOTSPOT_ROUTE：1=补热点网段回程路由(默认) 0=不补 */
     char hotspot_if[32];   /* HOTSPOT_IF：热点（AP）接口名 */
     char hotspot_dns[64];  /* HOTSPOT_DNS：DNS 劫持目标；空 = 自动取 net.<APN口>.dns1 */
     char iptables_bin[64]; /* IPTABLES_BIN：热点兜底调用的 iptables 路径 */
@@ -96,6 +97,7 @@ static cfg_t C = {
     .force_del = 0,
     .hotspot_nat = 0,
     .hotspot_rule = 1,
+    .hotspot_route = 1,
     .hotspot_if = "softap0",
     .hotspot_dns = "",
     .iptables_bin = "/system/bin/iptables",
@@ -327,6 +329,7 @@ static void set_kv(const char *k, const char *v)
     else if (!strcmp(k, "FORCE_DEL")) C.force_del = atoi(v);
     else if (!strcmp(k, "HOTSPOT_NAT")) C.hotspot_nat = atoi(v);
     else if (!strcmp(k, "HOTSPOT_RULE")) C.hotspot_rule = atoi(v);
+    else if (!strcmp(k, "HOTSPOT_ROUTE")) C.hotspot_route = atoi(v);
     else if (!strcmp(k, "HOTSPOT_IF")) snprintf(C.hotspot_if, sizeof(C.hotspot_if), "%s", v);
     else if (!strcmp(k, "HOTSPOT_DNS")) snprintf(C.hotspot_dns, sizeof(C.hotspot_dns), "%s", v);
     else if (!strcmp(k, "IPTABLES_BIN")) snprintf(C.iptables_bin, sizeof(C.iptables_bin), "%s", v);
@@ -401,6 +404,7 @@ static void load_env(void)
     ENVI("FORCE_DEL", C.force_del);
     ENVI("HOTSPOT_NAT", C.hotspot_nat);
     ENVI("HOTSPOT_RULE", C.hotspot_rule);
+    ENVI("HOTSPOT_ROUTE", C.hotspot_route);
     ENVS("HOTSPOT_IF", C.hotspot_if);
     ENVS("HOTSPOT_DNS", C.hotspot_dns);
     ENVS("IPTABLES_BIN", C.iptables_bin);
@@ -1080,6 +1084,7 @@ static int g_hs_reverifying;       /* 1 = 本次 apply 来自定时复核（不�
 static char g_hs_dev[IFNAMSIZ];    /* 下发时的上行 dev */
 static char g_hs_dns[64];          /* 下发时的 DNS（空 = 未下发 DNS 规则） */
 static char g_hs_subnet[32];       /* 下发到目标表的热点回程网段（如 192.168.43.0/24） */
+static int g_hs_route_owned;       /* 1 = 回程路由由本模块写入（main 表下避免误删系统直连路由） */
 
 /* 执行外部命令（argv 形式，不经 shell；子进程 stdout/stderr 丢弃）。
  * 参数：argv - NULL 结尾的参数数组，argv[0] 为绝对路径
@@ -1349,7 +1354,7 @@ static void hotspot_apply(const char *dev, const char *dns)
 
     char subnet[32];
     subnet[0] = 0;
-    if (C.table_veh != TABLE_MAIN)
+    if (C.hotspot_route)
         hs_subnet_of(hs, subnet, sizeof(subnet));
 
     if (C.dry) {
@@ -1434,7 +1439,7 @@ static void hotspot_apply(const char *dev, const char *dns)
     }
 
     /* 原生 ip rule 若是按 fwmark/iif lo 限定的，转发流量进不了目标表：补一条 iif 规则 */
-    if (C.hotspot_rule && C.table_veh != TABLE_MAIN) {
+    if (C.hotspot_rule) {
         int present = hs_rule_present(hs, tbl);
         if (present == 0) {
             char pref[12];
@@ -1447,21 +1452,27 @@ static void hotspot_apply(const char *dev, const char *dns)
         }
     }
 
-    /* 回程路由：目标表只有 default 指向 APN 时，目的为热点客户端的回包会命中
-     * default 被送回 APN（表 20 的优先级早于 main，热点网段只在 main 表里）。
-     * 把热点网段写进目标表，回包就能经热点口送回客户端；与 NAT/DNS 同生命周期。 */
+    /* 回程路由（HOTSPOT_ROUTE=1）：目标表只有 default 指向 APN 时，目的为热点
+     * 客户端的回包会命中 default 被送回 APN（表 20 的优先级早于 main，热点网段
+     * 只在 main 表里）。把热点网段写进目标表，回包就能经热点口送回客户端；
+     * 与 NAT/DNS 同生命周期。 */
     if (subnet[0]) {
-        if (hs_route_present(subnet, hs, tbl) != 1) {
+        int present = hs_route_present(subnet, hs, tbl);
+        if (present != 1) {
             const char *r[] = { C.ip_bin, "-4", "route", "replace", subnet,
                                 "dev", hs, "table", tbl, NULL };
             if (run_argv(r) == 0) {
                 logmsg("HOTSPOT route: %s dev %s table %s", subnet, hs, tbl);
                 g_hs_repaired = 1;
+                g_hs_route_owned = 1;
             } else {
+                g_hs_route_owned = 0;
                 logmsg_key("hs|route-fail",
                            "WARN: hotspot: 回程路由写入失败（ip route replace）");
             }
         }
+    } else {
+        g_hs_route_owned = 0;
     }
     snprintf(g_hs_subnet, sizeof(g_hs_subnet), "%s", subnet);
 
@@ -1472,10 +1483,14 @@ static void hotspot_apply(const char *dev, const char *dns)
     snprintf(g_hs_dev, sizeof(g_hs_dev), "%s", devb);
     snprintf(g_hs_dns, sizeof(g_hs_dns), "%s", dnsb);
 
-    /* 落标记：下次启动即使 HOTSPOT_NAT 已改回 0，也知道要清一次残留规则 */
+    /* 落标记：下次启动即使 HOTSPOT_NAT 已改回 0，也知道要清一次残留规则；
+     * 同时记下本模块写入的回程网段，重启后据此清理，不会误删系统自带路由。 */
     FILE *mk = fopen(HS_MARK, "w");
-    if (mk)
+    if (mk) {
+        if (g_hs_route_owned && g_hs_subnet[0])
+            fprintf(mk, "%s\n", g_hs_subnet);
         fclose(mk);
+    }
 
     /* 只在下发/修补之后安排有限次复核（默认 3 次 × 30s），过后回到纯事件驱动，
      * 不再周期性唤醒 CPU；普通事件只补 1 次复核，防止 netd 恰好随后刷表。 */
@@ -1502,6 +1517,7 @@ static void hotspot_cleanup(void)
         g_hs_dev[0] = 0;
         g_hs_dns[0] = 0;
         g_hs_subnet[0] = 0;
+        g_hs_route_owned = 0;
         return;
     }
 
@@ -1523,18 +1539,28 @@ static void hotspot_cleanup(void)
     IPT("filter", "-X", HS_FWD);
 
     /* 无条件尝试删除（-D/-del 不存在时本就返回非 0）：开关从 1 改成 0 后也要能把旧规则清掉 */
-    if (C.table_veh != TABLE_MAIN) {
+    {
         const char *r[] = { C.ip_bin, "rule", "del", "iif", hs, "lookup", tbl, NULL };
         for (int i = 0; i < 3; i++)
             if (run_argv(r) != 0)
                 break;
+    }
 
-        /* 进程重启后内存里没有 g_hs_subnet，兜底从接口现地址推算一次 */
-        char subnet[32];
-        if (g_hs_subnet[0])
+    /* 回程路由按 HOTSPOT_ROUTE 清理；只删本模块写入过的网段（当前进程记录
+     * 或 HS_MARK 中的网段），避免误删系统自带路由。 */
+    if (C.hotspot_route) {
+        char mark_subnet[32] = "";
+        FILE *mf = fopen(HS_MARK, "r");
+        if (mf) {
+            if (fgets(mark_subnet, sizeof(mark_subnet), mf))
+                mark_subnet[strcspn(mark_subnet, "\r\n")] = 0;
+            fclose(mf);
+        }
+        char subnet[32] = "";
+        if (g_hs_route_owned && g_hs_subnet[0])
             snprintf(subnet, sizeof(subnet), "%s", g_hs_subnet);
-        else if (!hs_subnet_of(hs, subnet, sizeof(subnet)))
-            subnet[0] = 0;
+        else if (mark_subnet[0])
+            snprintf(subnet, sizeof(subnet), "%s", mark_subnet);
         if (subnet[0]) {
             const char *d[] = { C.ip_bin, "-4", "route", "del", subnet,
                                 "dev", hs, "table", tbl, NULL };
@@ -1550,6 +1576,7 @@ static void hotspot_cleanup(void)
     g_hs_dev[0] = 0;
     g_hs_dns[0] = 0;
     g_hs_subnet[0] = 0;
+    g_hs_route_owned = 0;
 }
 
 /* 每轮维护后调用：热点开着、且目标表 default 正是本模块为 APN 写的那条（want 非空）
@@ -1755,10 +1782,11 @@ static void status(void)
         char dns[64] = "";
         if (ifn[0])
             hotspot_dns_for(ifn, dns, sizeof(dns));
-        logmsg("hotspot: if=%s up=%s rule=%s dns=%s",
+        logmsg("hotspot: if=%s up=%s rule=%s route=%s dns=%s",
                C.hotspot_if,
                hotspot_iface_ready() ? "yes" : "no",
                C.hotspot_rule ? "on" : "off",
+               C.hotspot_route ? "on" : "off",
                dns[0] ? dns : "(none)");
     } else {
         logmsg("hotspot: off (HOTSPOT_NAT=0)");

@@ -81,6 +81,7 @@ WIFI_YIELD=0
 HOTSPOT_NAT=1
 HOTSPOT_IF=$AP_IF
 HOTSPOT_RULE=1
+HOTSPOT_ROUTE=1
 LOG=$LOG
 LOCK_DIR=$LOCK
 OWN_FILE=$OWN
@@ -152,6 +153,17 @@ sleep 1
 check_eq "nat 链残留"    "$(iptables -t nat -S 2>/dev/null | grep -c rnw_hs)" 0
 check_eq "ip rule 残留"  "$(n_rule)" 0
 check_eq "回程路由残留"  "$(n_route)" 0
+
+echo "== 场景 7：HOTSPOT_ROUTE=0 时不应写入回程路由 =="
+rm -f "$LOG"
+nohup env CONF="$CONF" HOTSPOT_ROUTE=0 "$BIN" >/dev/null 2>&1 &
+sleep 2
+tick
+check_eq "关闭后 MASQUERADE 条数" "$(n_post)" 1
+check_eq "关闭后回程路由条数"     "$(n_route)" 0
+kill -TERM "$(pidof rnw_hs 2>/dev/null)" 2>/dev/null
+sleep 1
+check_eq "关闭后退出无路由残留"   "$(n_route)" 0
 
 echo
 echo "结果：通过 $PASS 项，失败 $FAIL 项"
